@@ -118,6 +118,7 @@
 import {
   LayoutDashboard,
   CalendarDays,
+  Radio,
   Printer,
   Music2,
   BarChart3,
@@ -132,6 +133,7 @@ import {
   Ban,
   ListMusic,
   Globe,
+  HardDrive,
   Database,
   Lock,
   Ticket,
@@ -186,7 +188,8 @@ const menuGroups = computed(() => [
         label: locale.value.menu?.dataAnalysis || '数据分析',
         id: 'data-analysis',
         permissionId: 'data-analysis'
-      }
+      },
+      { icon: Radio, label: locale.value.menu?.playback || '播放控制', id: 'playback' }
     ]
   },
   {
@@ -206,12 +209,13 @@ const menuGroups = computed(() => [
       { icon: Bell, label: locale.value.menu?.notifications || '通知管理', id: 'notifications' },
       { icon: Mail, label: locale.value.menu?.smtpConfig || '推送配置', id: 'smtp-config' },
       { icon: Clock, label: locale.value.menu?.playtimes || '播放时段', id: 'playtimes' },
-      { icon: FileEdit, label: locale.value.menu?.requestTimes || '点歌时段', id: 'request-times' },
+      { icon: FileEdit, label: locale.value.menu?.requestTimes || '投稿计划', id: 'request-times' },
       { icon: BookOpen, label: locale.value.menu?.semesters || '学期管理', id: 'semesters' },
       { icon: Ban, label: locale.value.menu?.blacklist || '黑名单', id: 'blacklist' },
       { icon: Ticket, label: locale.value.menu?.cardCodes || '卡密管理', id: 'card-codes' },
       { icon: ListMusic, label: locale.value.menu?.musicSource || '音源控制', id: 'music-source' },
       { icon: Globe, label: locale.value.menu?.siteConfig || '站点配置', id: 'site-config' },
+      { icon: HardDrive, label: locale.value.menu?.storage || '存储配置', id: 'storage' },
       { icon: Database, label: locale.value.menu?.database || '数据库', id: 'database' },
       { icon: Activity, label: locale.value.menu?.systemBoard || '系统看板', id: 'system-board' },
       { icon: ScrollText, label: locale.value.menu?.auditLog || '日志审计', id: 'audit-log' },

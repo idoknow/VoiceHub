@@ -1,9 +1,16 @@
+import {
+  normalizeRequestTimeAcceptMode,
+  normalizeRequestTimePriority
+} from '~~/app/utils/requestTime'
 import { normalizeSubmittedTemplates } from '~~/server/utils/permission-admin'
-import { normalizePermissionTokens } from '~~/app/utils/admin-permissions'
+import { hasAdminPermission, normalizePermissionTokens, PRIV_ORGANIZATION_LABEL } from '~~/app/utils/admin-permissions'
+import { ORGANIZATION_LABEL_FIELDS, parseOrganizationLabel } from '~/utils/organization-labels'
 import { recordAdminAudit } from '~~/server/utils/admin-audit'
+import { sanitizeRestoredStorageKey } from '~~/server/utils/storage/song-storage'
 import { defineEventHandler, readBody, readMultipartFormData } from 'h3'
 import { db } from '~/drizzle/db'
 import { pluginClearOrder, restorePluginRecord } from '~~/server/utils/music-source-plugins/backup'
+import { quarantineStorageForRestore, storageClearOrder, restoreStorageRecord } from '~~/server/utils/storage/file-backup'
 import {
   adminAuditLogs,
   apiKeyPermissions,
@@ -42,6 +49,8 @@ import { restoreAstrbotBindings } from '~~/server/utils/astrbot-backup'
 import { validateThemeConfig } from '~~/server/utils/theme-config'
 import { createApiError } from '~~/server/utils/apiError'
 import { clearDefaultPlayTime } from '~~/server/utils/play-time-default'
+import { readBroadcastPolicyBackup } from '~~/server/utils/play-slot'
+import { prepareBroadcastSafetyChange } from '~~/server/services/broadcastPlayback'
 import { SERVER_ERROR_CODES } from '~~/server/config/constants'
 import { normalizeScheduleVisibilitySettings } from '~~/server/utils/system-settings-defaults'
 import { syncAllSequences } from '~~/server/utils/sequence-sync'
@@ -171,8 +180,10 @@ export default defineEventHandler(async (event) => {
       }
     }
 
+    await quarantineStorageForRestore()
     // 如果需要清空现有数据
     if (clearExisting) {
+      for (const table of storageClearOrder) await db.delete(table)
       console.log('清空现有数据...')
       try {
         if (shouldOverwriteSuperAdmin) {
@@ -308,6 +319,9 @@ export default defineEventHandler(async (event) => {
       'songBlacklist',
       'cardCodes',
       'songs',
+      'storageFiles',
+      'storageFileReferences',
+      'storageCleanupJobs',
       'songCollaborators',
       'collaborationLogs',
       'songReplayRequests',
@@ -359,6 +373,11 @@ export default defineEventHandler(async (event) => {
                     }
                     // 根据表名选择恢复策略
                     switch (tableName) {
+                      case 'storageFiles':
+                      case 'storageFileReferences':
+                      case 'storageCleanupJobs':
+                        await restoreStorageRecord(tx, tableName, record, songIdMapping)
+                        break
                       case 'musicSourcePlugins':
                       case 'musicSourcePluginRevisions':
                       case 'musicSourceConfigState':
@@ -909,6 +928,7 @@ export default defineEventHandler(async (event) => {
                           'artist',
                           'semester',
                           'cover',
+                          'storageKey',
                           'musicPlatform',
                           'musicId',
                           'musicSourceData',
@@ -923,6 +943,10 @@ export default defineEventHandler(async (event) => {
                             songData[field] = record[field]
                           }
                         })
+                        // 备份是外部产物：storageKey 仅接受合法对象 key，防路径穿越与任意签名
+                        if (songData.storageKey !== undefined) {
+                          songData.storageKey = sanitizeRestoredStorageKey(songData.storageKey)
+                        }
 
                         // 布尔字段，提供默认值
                         songData.played = record.hasOwnProperty('played') ? record.played : false
@@ -1044,7 +1068,7 @@ export default defineEventHandler(async (event) => {
 
                       case 'playTimes':
                         // 动态构建播放时段数据，自动跳过不存在的字段
-                        const playTimeData: any = {}
+                        const playTimeData: any = readBroadcastPolicyBackup(record)
                         const playTimeFields = ['name', 'startTime', 'endTime', 'description', 'weekdays']
 
                         playTimeFields.forEach((field) => {
@@ -1215,6 +1239,16 @@ export default defineEventHandler(async (event) => {
                         break
 
                       case 'systemSettings':
+                        if (hasAdminPermission(user, PRIV_ORGANIZATION_LABEL)) {
+                          for (const field of ORGANIZATION_LABEL_FIELDS) {
+                            if (!Object.hasOwn(record, field)) continue
+                            const label = parseOrganizationLabel(record[field])
+                            if (label !== null) record[field] = label
+                            else delete record[field]
+                          }
+                        } else {
+                          for (const field of ORGANIZATION_LABEL_FIELDS) delete record[field]
+                        }
                         // 动态构建系统设置数据，自动跳过不存在的字段
                         let systemSettingsData: any = {}
                         const systemSettingsFields = [
@@ -1225,7 +1259,9 @@ export default defineEventHandler(async (event) => {
                           'enabledThemes',
                           'telemetryEnabled',
                           'siteTitle',
+                          ...ORGANIZATION_LABEL_FIELDS,
                           'siteLogoUrl',
+                          'broadcastEnhancedSafety',
                           'schoolLogoHomeUrl',
                           'schoolLogoPrintUrl',
                           'siteDescription',
@@ -1338,6 +1374,22 @@ export default defineEventHandler(async (event) => {
                           'legalConsentDocuments',
                           'enabledPlatforms',
                           'platformOrder',
+                          'storageEnabled',
+                          'storageProvider',
+                          'storageAccessMode',
+                          'storageAccountId',
+                          'storageEndpoint',
+                          'storageRegion',
+                          'storageBucket',
+                          'storageAccessKey',
+                          'storageSecretKey',
+                          'storagePublicBaseUrl',
+                          'storagePathPrefix',
+                          'storageMaxFileSizeMb',
+                          'storageAllowedExtensions',
+                          'storagePresignPutExpiresSeconds',
+                          'storageSignedUrlTtlSeconds',
+                          'storageSignedContentType',
                           'rolePermissionTemplates',
                           'apiLogLevel',
                           'apiLogRetentionDays',
@@ -1365,6 +1417,13 @@ export default defineEventHandler(async (event) => {
                         for (const field of ['scheduleDaysBefore', 'scheduleDaysAfter']) {
                           if (Object.prototype.hasOwnProperty.call(systemSettingsData, field) && (systemSettingsData[field] !== null && (!Number.isInteger(systemSettingsData[field]) || systemSettingsData[field] < 1 || systemSettingsData[field] > 730))) {
                             throw createApiError(400, SERVER_ERROR_CODES.COMMON_INVALID_PARAMS, `${field} 必须是 1-730 的正整数`)
+                          }
+                        }
+                        if (Object.hasOwn(systemSettingsData, 'broadcastEnhancedSafety')) {
+                          if (hasAdminPermission(user, 'system-settings:secrets') && typeof systemSettingsData.broadcastEnhancedSafety === 'boolean') {
+                            await prepareBroadcastSafetyChange(tx, systemSettingsData.broadcastEnhancedSafety)
+                          } else {
+                            delete systemSettingsData.broadcastEnhancedSafety
                           }
                         }
                         systemSettingsData = normalizeScheduleVisibilitySettings(systemSettingsData)
@@ -2210,6 +2269,8 @@ export default defineEventHandler(async (event) => {
                           endTime: record.endTime ? new Date(record.endTime) : null,
                           enabled: record.enabled !== undefined ? record.enabled : true,
                           description: record.description || null,
+                          priority: normalizeRequestTimePriority(record.priority),
+                          acceptMode: normalizeRequestTimeAcceptMode(record.acceptMode),
                           expected: record.expected || 0,
                           accepted: record.accepted || 0,
                           past: record.past !== undefined ? record.past : false,
@@ -2218,7 +2279,7 @@ export default defineEventHandler(async (event) => {
                         }
 
                         if (mode === 'merge') {
-                          // 检查是否存在相同名称的请求时段
+                          // 检查是否存在相同名称的投稿计划
                           const existingRequestTime = await tx
                             .select()
                             .from(requestTimes)
@@ -2584,11 +2645,7 @@ export default defineEventHandler(async (event) => {
                         console.warn(`暂不支持恢复表: ${tableName}`)
                         return // 跳出当前事务，不处理此记录
                     }
-                  },
-                  {
-                    timeout: 15000, // 每个记录事务15秒超时
-                    maxWait: 3000 // 最大等待时间3秒
-                  } as any
+                  }
                 )
 
                 // 成功处理，跳出重试循环
@@ -2635,11 +2692,15 @@ export default defineEventHandler(async (event) => {
               }
             }
 
-            // 如果所有重试都失败了，记录错误
-            if (retryCount > maxRetries && lastError) {
+            // 不可重试错误或重试耗尽都必须上报，避免恢复接口在零写入时仍返回成功
+            if (lastError) {
+              const failure = lastError as any
+              const detail = String(failure?.cause?.message || failure?.message || failure)
+                .split('\n')[0]
+                .slice(0, 200)
               console.error(`恢复记录最终失败 (${tableName}):`, lastError)
               restoreResults.details.errors.push(
-                `${tableName}: ${lastError.message} (重试${maxRetries}次后失败)`
+                `${tableName}: ${detail}${retryCount > 1 ? `（重试${retryCount - 1}次后失败）` : '（不可重试）'}`
               )
               consecutiveErrors++
 
@@ -2649,7 +2710,7 @@ export default defineEventHandler(async (event) => {
                 consecutiveErrors = 0
                 console.warn(`由于连续错误，将批处理大小调整为: ${batchSize}`)
               }
-            } else if (retryCount <= maxRetries) {
+            } else {
               // 成功处理，重置连续错误计数
               consecutiveErrors = 0
             }

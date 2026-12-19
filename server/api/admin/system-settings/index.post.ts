@@ -1,7 +1,9 @@
-import { hasAdminPermission, PRIV_LOGS } from '~~/app/utils/admin-permissions'
+import { hasAdminPermission, PRIV_LOGS, PRIV_ORGANIZATION_LABEL } from '~~/app/utils/admin-permissions'
+import { ORGANIZATION_LABEL_FIELDS, parseOrganizationLabel } from '~/utils/organization-labels'
 import { db } from '~/drizzle/db'
-import { systemSettings } from '~/drizzle/schema'
-import { eq } from 'drizzle-orm'
+import { astrbotBindings, astrbotBindTickets, systemSettings } from '~/drizzle/schema'
+import { eq, isNotNull } from 'drizzle-orm'
+import { prepareBroadcastSafetyChange } from '~~/server/services/broadcastPlayback'
 import { SMTP_PASSWORD_MASK, SECRET_FIELD_MASK, maskSystemSettingsSecrets } from './secretMask'
 import { findSuperAdminOnlySettingFields, stripSuperAdminOnlySettingFields } from '~/utils/settingsPermissions'
 import { isValidAstrbotWeeklyConfigInput, normalizeAstrbotWeeklyConfig } from '~~/server/utils/astrbot-weekly-config'
@@ -31,6 +33,7 @@ import {
 import { parseThemeArray, validateThemeConfig } from '~~/server/utils/theme-config'
 import { fetchGradeClassOptions } from '~~/server/utils/grade-class-options'
 import { normalizeAstrbotBaseUrl } from '~~/server/utils/astrbot-notification'
+import { isAstrbotBindingConfigChange } from '~~/server/utils/astrbot-bind-ticket'
 import {
   ASTRBOT_GROUP_EVENT_KEYS,
   normalizeAstrbotGroupEvents,
@@ -40,6 +43,20 @@ import {
 import { ASTRBOT_PLATFORMS } from '~~/server/utils/astrbot-platforms'
 import { ESA_CAPTCHA_ENDPOINTS, parseEsaCaptchaScenes } from '~/utils/esaCaptcha'
 import { invalidScopeFields, isAdminSettingsScope, pickScopeSettings } from '~~/server/utils/admin-settings-scope'
+import { assertSafeOutboundUrl } from '~~/server/utils/outbound-url'
+import { isStorageProviderKey } from '~~/server/utils/storage/presets'
+import { StorageConfigError, resolveStorageEndpointUrl, collectStorageConfigErrors } from '~~/server/utils/storage/provider'
+import { lockStorage, assertStorageTargetUnused, type StorageTx } from '~~/server/utils/storage/file-store'
+import { withPermissionTransaction } from '~~/server/utils/permission-admin'
+import {
+  SONG_STORAGE_PUT_EXPIRES_MAX,
+  SONG_STORAGE_PUT_EXPIRES_MIN,
+  SONG_STORAGE_SIGNED_TTL_MAX,
+  SONG_STORAGE_SIGNED_TTL_MIN,
+  mapSongStorageSettings,
+  normalizeStoragePathPrefix,
+  parseAllowedExtensions
+} from '~~/server/utils/storage/song-storage'
 
 /**
  * 解析数据库中存储的平台数组（历史脏数据/异常写入时回退默认值）
@@ -206,6 +223,15 @@ export default defineEventHandler(async (event) => {
 
     // 验证请求体
     let updateData: any = {}
+    for (const field of ORGANIZATION_LABEL_FIELDS) {
+      if (!body || !Object.hasOwn(body, field)) continue
+      if (!hasAdminPermission(user, PRIV_ORGANIZATION_LABEL)) {
+        throw createApiError(403, SERVER_ERROR_CODES.COMMON_INSUFFICIENT_PERMISSION, '仅超级管理员可修改组织显示名称')
+      }
+      const label = parseOrganizationLabel(body[field])
+      if (label === null) throw createApiError(400, SERVER_ERROR_CODES.COMMON_INVALID_PARAMS, '组织显示名称无效')
+      updateData[field] = label
+    }
 
     // 获取当前设置，用于验证依赖配置的完整性
     const settingsResult = await db.select().from(systemSettings).limit(1)
@@ -986,6 +1012,110 @@ export default defineEventHandler(async (event) => {
       }
     }
 
+    // 歌曲存储配置（S3 兼容对象存储）：类型、取值范围与启用时的合并校验
+    const submittedStorageFields = Object.keys(body || {}).filter((field) => field.startsWith('storage'))
+    if (submittedStorageFields.length > 0) {
+      for (const field of [
+        'storageEndpoint',
+        'storageAccountId',
+        'storageRegion',
+        'storageBucket',
+        'storageAccessKey',
+        'storagePublicBaseUrl'
+      ]) {
+        if (body[field] === undefined) continue
+        if (body[field] !== null && typeof body[field] !== 'string') {
+          throw createApiError(400, SERVER_ERROR_CODES.COMMON_INVALID_PARAMS, `${field} 必须是字符串或 null`)
+        }
+        const value = typeof body[field] === 'string' ? body[field].trim() : ''
+        updateData[field] = value || null
+      }
+
+      // 密钥留空或回传掩码表示保留原值
+      if (body.storageSecretKey !== undefined && body.storageSecretKey !== SECRET_FIELD_MASK) {
+        if (body.storageSecretKey !== null && typeof body.storageSecretKey !== 'string') {
+          throw createApiError(400, SERVER_ERROR_CODES.COMMON_INVALID_PARAMS, 'storageSecretKey 必须是字符串或 null')
+        }
+        const value = typeof body.storageSecretKey === 'string' ? body.storageSecretKey.trim() : ''
+        if (value) updateData.storageSecretKey = value
+      }
+
+      if (body.storageEnabled !== undefined) {
+        if (typeof body.storageEnabled !== 'boolean') {
+          throw createApiError(400, SERVER_ERROR_CODES.COMMON_INVALID_PARAMS, 'storageEnabled 必须是布尔值')
+        }
+        updateData.storageEnabled = body.storageEnabled
+      }
+      if (body.storageSignedContentType !== undefined) {
+        if (typeof body.storageSignedContentType !== 'boolean') {
+          throw createApiError(400, SERVER_ERROR_CODES.COMMON_INVALID_PARAMS, 'storageSignedContentType 必须是布尔值')
+        }
+        updateData.storageSignedContentType = body.storageSignedContentType
+      }
+
+      if (body.storageProvider !== undefined) {
+        const provider = typeof body.storageProvider === 'string' ? body.storageProvider.trim() : ''
+        if (!isStorageProviderKey(provider)) {
+          throw createApiError(400, SERVER_ERROR_CODES.SONG_STORAGE_PROVIDER_UNSUPPORTED, '不支持的存储厂商')
+        }
+        updateData.storageProvider = provider
+      }
+      if (body.storageAccessMode !== undefined) {
+        if (body.storageAccessMode !== 'public' && body.storageAccessMode !== 'private') {
+          throw createApiError(400, SERVER_ERROR_CODES.COMMON_INVALID_PARAMS, 'storageAccessMode 必须是 public 或 private')
+        }
+        updateData.storageAccessMode = body.storageAccessMode
+      }
+      if (body.storagePathPrefix !== undefined) {
+        try {
+          updateData.storagePathPrefix = normalizeStoragePathPrefix(body.storagePathPrefix)
+        } catch (error: any) {
+          throw createApiError(400, SERVER_ERROR_CODES.COMMON_INVALID_PARAMS, error?.message || '存储路径前缀不合法')
+        }
+      }
+      if (body.storageAllowedExtensions !== undefined) {
+        if (typeof body.storageAllowedExtensions !== 'string') {
+          throw createApiError(400, SERVER_ERROR_CODES.COMMON_INVALID_PARAMS, 'storageAllowedExtensions 必须是逗号分隔的字符串')
+        }
+        updateData.storageAllowedExtensions = parseAllowedExtensions(body.storageAllowedExtensions).join(',')
+      }
+
+      for (const [field, min, max] of [
+        ['storageMaxFileSizeMb', 1, 5120],
+        ['storagePresignPutExpiresSeconds', SONG_STORAGE_PUT_EXPIRES_MIN, SONG_STORAGE_PUT_EXPIRES_MAX],
+        ['storageSignedUrlTtlSeconds', SONG_STORAGE_SIGNED_TTL_MIN, SONG_STORAGE_SIGNED_TTL_MAX]
+      ] as Array<[string, number, number]>) {
+        if (body[field] === undefined) continue
+        const value = Number(body[field])
+        if (!Number.isInteger(value) || value < min || value > max) {
+          throw createApiError(400, SERVER_ERROR_CODES.COMMON_INVALID_PARAMS, `${field} 必须是 ${min}-${max} 的整数`)
+        }
+        updateData[field] = value
+      }
+
+      // 交叉校验：提交值与已持久化值合并后判定，启用时配置必须完整且目标地址安全
+      const mergedStorageRow = { ...(settings as any), ...updateData }
+      const storageRuntime = mapSongStorageSettings(mergedStorageRow)
+      if (mergedStorageRow.storageEnabled === true) {
+        const [firstStorageError] = collectStorageConfigErrors(storageRuntime.config)
+        if (firstStorageError) {
+          throw createApiError(400, firstStorageError.code, firstStorageError.message,
+            firstStorageError.params ? { params: firstStorageError.params } : undefined)
+        }
+        let storageEndpoint = ''
+        try {
+          storageEndpoint = resolveStorageEndpointUrl(storageRuntime.config)
+        } catch (error: any) {
+          const code = error instanceof StorageConfigError ? error.code : SERVER_ERROR_CODES.SONG_STORAGE_NOT_CONFIGURED
+          throw createApiError(400, code, error?.message || '存储端点无效')
+        }
+        await assertSafeOutboundUrl(storageEndpoint, '存储端点')
+      }
+      if (storageRuntime.config.publicBaseUrl) {
+        await assertSafeOutboundUrl(storageRuntime.config.publicBaseUrl, '公网访问地址')
+      }
+    }
+
     // OAuth 配置字段
     if (body.allowOAuthRegistration !== undefined) {
       if (typeof body.allowOAuthRegistration !== 'boolean') {
@@ -1498,6 +1628,12 @@ export default defineEventHandler(async (event) => {
       updateData[field] = days
     }
 
+    if (body.broadcastEnhancedSafety !== undefined) {
+      if (typeof body.broadcastEnhancedSafety !== 'boolean') {
+        throw createApiError(400, SERVER_ERROR_CODES.COMMON_INVALID_PARAMS, '增强安全控制模式必须是布尔值')
+      }
+      updateData.broadcastEnhancedSafety = body.broadcastEnhancedSafety
+    }
     if (isAdminSettingsScope(scope)) {
       updateData = pickScopeSettings(scope, updateData)
     }
@@ -1517,12 +1653,39 @@ export default defineEventHandler(async (event) => {
       settings = newSettingsResult[0]
     } else {
       // 如果存在，更新设置
-      const updatedSettingsResult = await db
-        .update(systemSettings)
-        .set(updateData)
-        .where(eq(systemSettings.id, settings.id))
-        .returning()
-      settings = updatedSettingsResult[0]
+      const id = settings.id
+      const updatesBroadcastSafety = Object.hasOwn(updateData, 'broadcastEnhancedSafety')
+      const updatesStorage = Object.keys(updateData).some(field => field.startsWith('storage'))
+      if (updatesStorage || updatesBroadcastSafety || ['astrbotToken', 'astrbotEnabled', 'astrbotPlatforms'].some((field) => Object.hasOwn(updateData, field))) {
+        const persist = async (tx: StorageTx) => {
+          if (updatesStorage) await lockStorage(tx)
+          if (updatesBroadcastSafety) await prepareBroadcastSafetyChange(tx, updateData.broadcastEnhancedSafety)
+          const [before] = await tx.select().from(systemSettings).where(eq(systemSettings.id, id)).for('update')
+          if (updatesStorage && before) {
+            const next = { ...before, ...updateData }
+            const runtime = mapSongStorageSettings(next)
+            const [firstNextError] = next.storageEnabled ? collectStorageConfigErrors(runtime.config) : []
+            if (firstNextError) {
+              throw createApiError(400, firstNextError.code, firstNextError.message,
+                firstNextError.params ? { params: firstNextError.params } : undefined)
+            }
+            await assertStorageTargetUnused(tx, mapSongStorageSettings(before).config, runtime.config)
+          }
+          const [after] = await tx.update(systemSettings).set(updateData).where(eq(systemSettings.id, id)).returning()
+          if (before && after && isAstrbotBindingConfigChange(before, after)) {
+            await tx.delete(astrbotBindTickets)
+            await tx.update(astrbotBindings).set({ passwordResetGrantId: null })
+              .where(isNotNull(astrbotBindings.passwordResetGrantId))
+          }
+          return after
+        }
+        settings = updatesStorage ? await withPermissionTransaction(event, persist) : await db.transaction(persist)
+      } else {
+        ;[settings] = await db.update(systemSettings).set(updateData).where(eq(systemSettings.id, id)).returning()
+      }
+    }
+    if (!settings) {
+      throw createApiError(409, SERVER_ERROR_CODES.COMMON_TARGET_NOT_FOUND, '系统配置已变更，请刷新后重试')
     }
 
     if (updateData.telemetryEnabled !== undefined) {

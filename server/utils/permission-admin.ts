@@ -58,13 +58,17 @@ export type PermissionTransaction = Pick<
   'select' | 'update' | 'insert' | 'delete' | 'execute'
 >
 
+export async function lockPermissionChanges(tx: Pick<PermissionTransaction, 'execute'>) {
+  await tx.execute(sql`SELECT pg_advisory_xact_lock(19830, 1)`)
+}
+
 // 所有权限与账号变更共用事务锁；锁内刷新操作者，防止等待期间撤权后继续写入。
 export async function withPermissionTransaction<T>(
   event: H3Event,
   callback: (tx: PermissionTransaction, templates: Record<string, unknown>) => Promise<T>
 ): Promise<T> {
   return db.transaction(async (tx) => {
-    await tx.execute(sql`SELECT pg_advisory_xact_lock(19830, 1)`)
+    await lockPermissionChanges(tx)
     const templates = await getRolePermissionTemplatesCached(tx)
     const [operator] = await tx
       .select({
@@ -104,7 +108,13 @@ export async function loadPermissionHolderRows(
   executor: Pick<typeof db, 'select'> = db
 ): Promise<PermissionHolderRow[]> {
   const query = executor
-    .select({ id: users.id, role: users.role, permissions: users.permissions })
+    .select({
+      id: users.id,
+      role: users.role,
+      permissions: users.permissions,
+      username: users.username,
+      name: users.name
+    })
     .from(users)
     .where(eq(users.status, 'active'))
   return query
@@ -335,6 +345,7 @@ export async function buildPermissionMatrix() {
 
   const rows = await loadPermissionHolderRows()
   const holders = collectCodeHolders(rows, templates)
+  const rowById = new Map(rows.map((row) => [row.id, row]))
   const roleCounts = await db
     .select({ role: users.role, count: count() })
     .from(users)
@@ -362,6 +373,16 @@ export async function buildPermissionMatrix() {
     customizedRoles: configuredRoles,
     codeHolders: Object.fromEntries(
       Object.entries(holders).map(([code, ids]) => [code, ids.length])
+    ),
+    // 持有者完整名单（用户名/昵称不脱敏，仅后台权限矩阵可见）
+    codeHolderUsers: Object.fromEntries(
+      Object.entries(holders).map(([code, ids]) => [
+        code,
+        ids.map((id) => {
+          const row = rowById.get(id)
+          return { id, username: row?.username ?? '', name: row?.name ?? null, role: row?.role ?? 'USER' }
+        })
+      ])
     ),
     explicitGrantUsers: rows.filter(
       (row) => row.permissions !== null && row.permissions !== undefined

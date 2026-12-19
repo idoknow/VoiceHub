@@ -4,6 +4,7 @@ import { stripTypeScriptTypes } from 'node:module'
 import { createError } from 'h3'
 import test from 'node:test'
 import * as permissions from '../../app/utils/admin-permissions.ts'
+import * as organizationLabels from '../../app/utils/organization-labels.ts'
 import * as scopes from '../../server/utils/admin-settings-scope.ts'
 import { resolvePermissionRouteGuard } from '../../server/utils/admin-permission-routes.ts'
 import {
@@ -113,18 +114,31 @@ function settingsRuntime() {
     enablePlayTimeSelection: true, playSlotRequired: false, enableRequestTimeLimitation: true,
     forceBlockAllRequests: false, enabledPlatforms: '["netease"]', platformOrder: '["netease"]',
     sameSongRestrictionHours: 3, enableSubmissionRestriction: true,
-    apiLogLevel: 'all', apiLogRetentionDays: 90, auditLogRetentionDays: 180
+    apiLogLevel: 'all', apiLogRetentionDays: 90, auditLogRetentionDays: 180,
+    organizationLabelZh: '学院', organizationLabelEn: 'Department'
   }
   let writes = 0
+  let invalidations = 0
+  let recoveryRevocations = 0
   const audits: Array<{ action: string; options: any }> = []
   const db = {
-    select: () => ({ from: () => ({ limit: async () => [{ ...settings }] }) }),
-    update: () => ({ set: (patch: any) => ({ where: () => ({ returning: async () => {
+    transaction: async (work: (tx: any) => Promise<unknown>) => work(db),
+    select: () => ({ from: () => ({
+      limit: async () => [{ ...settings }],
+      where: () => ({ for: async () => [{ ...settings }] })
+    }) }),
+    delete: async (table: string) => { assert.equal(table, 'tickets'); invalidations++ },
+    update: (table: any) => ({ set: (patch: any) => ({ where: () => table === 'bindings'
+      ? (assert.deepEqual(patch, { passwordResetGrantId: null }), recoveryRevocations++, Promise.resolve())
+      : ({ returning: async () => {
       settings = { ...settings, ...patch }; writes++; return [{ ...settings }]
     } }) }) })
   }
   const deps = {
-    ...permissions, ...scopes, db, systemSettings: { id: 'id' },
+    ...permissions, ...organizationLabels, ...scopes, db, systemSettings: { id: 'id' },
+    astrbotBindTickets: 'tickets', astrbotBindings: 'bindings', isNotNull: () => null,
+    isAstrbotBindingConfigChange: (before: any, after: any) =>
+      ['astrbotToken', 'astrbotEnabled', 'astrbotPlatforms'].some(key => before[key] !== after[key]),
     eq: () => null, defineEventHandler: (fn: any) => fn, readBody: async (event: any) => event.body,
     getMethod: (event: any) => event.method, getRouterParam: (event: any) => event.scope,
     createApiError, createError, SERVER_ERROR_CODES, maskSystemSettingsSecrets, SMTP_PASSWORD_MASK, SECRET_FIELD_MASK, parseEsaCaptchaScenes,
@@ -138,8 +152,43 @@ function settingsRuntime() {
   const writeSettings = handler('server/api/admin/system-settings/index.post.ts', deps)
   const scoped = handler('server/api/admin/system-settings/[scope].ts', { ...deps, readSettings, writeSettings })
   const call = (scope: string, method: string, codes: string[], body?: any) => scoped({ scope, method, body, context: { user: { perms: role(...codes) } } })
-  return { call, settings: () => settings, writes: () => writes, audits: () => audits }
+  const callGeneral = (codes: string[], body: any) => writeSettings({ method: 'POST', body, context: { user: { perms: role(...codes) } } })
+  return { call, callGeneral, settings: () => settings, writes: () => writes, audits: () => audits,
+    invalidations: () => invalidations, recoveryRevocations: () => recoveryRevocations }
 }
+
+test('实际设置处理器仅允许超级管理员保存、清空组织显示名称', async () => {
+  const runtime = settingsRuntime()
+  const saved = await runtime.callGeneral(['*'], { organizationLabelZh: '  部门  ', organizationLabelEn: ' Student Class ' })
+  assert.equal(saved.organizationLabelZh, '部门')
+  assert.equal(saved.organizationLabelEn, 'Student Class')
+  assert.equal(runtime.writes(), 1)
+
+  await assert.rejects(
+    runtime.callGeneral(['system-settings:write'], { organizationLabelZh: '班级' }),
+    { statusCode: 403 }
+  )
+  for (const body of [{ organizationLabelZh: '<script>' }, { organizationLabelEn: null }, { organizationLabelEn: '长'.repeat(25) }]) {
+    await assert.rejects(runtime.callGeneral(['*'], body), { statusCode: 400 })
+  }
+  assert.equal(runtime.writes(), 1, '拒绝的提交不得落库')
+
+  const cleared = await runtime.callGeneral(['*'], { organizationLabelZh: ' ', organizationLabelEn: '' })
+  assert.equal(cleared.organizationLabelZh, '')
+  assert.equal(cleared.organizationLabelEn, '')
+  assert.equal(runtime.writes(), 2)
+})
+
+test('机器人配置提交仅在绑定相关值变动时作废旧票据', async () => {
+  const runtime = settingsRuntime()
+  await runtime.call('astrbot', 'POST', ['astrbot:write'], { astrbotToken: SECRET_FIELD_MASK })
+  assert.equal(runtime.invalidations(), 0)
+  assert.equal(runtime.recoveryRevocations(), 0)
+  await runtime.call('astrbot', 'POST', ['astrbot:write'], { astrbotToken: 'next-token' })
+  await runtime.call('astrbot', 'POST', ['astrbot:write'], { astrbotToken: 'bot-secret' })
+  assert.equal(runtime.invalidations(), 2)
+  assert.equal(runtime.recoveryRevocations(), 2)
+})
 
 test('实际模块配置处理器读取和保存均裁剪字段，掩码不能回写成真实密码', async () => {
   const runtime = settingsRuntime()
@@ -316,8 +365,14 @@ test('后台写接口要么记录审计，要么在豁免清单中说明原因',
   // 扫描结果为空说明路径或匹配规则失效，此时断言会假通过
   assert.ok(files.length >= 60, `后台写接口数量异常: ${files.length}`)
 
-  const unaudited = files.filter((file) =>
-    !readFileSync(new URL(`../../server/api/admin/${file}`, import.meta.url), 'utf8').includes('recordAdminAudit')
-  )
+  const broadcastAudit = readFileSync(new URL('../../server/utils/broadcast-command.ts', import.meta.url), 'utf8')
+  const unaudited = files.filter((file) => {
+    const source = readFileSync(new URL(`../../server/api/admin/${file}`, import.meta.url), 'utf8')
+    const audited = source.includes('recordAdminAudit') ||
+      // 通用文件存储接口由 storageApi 统一校验权限并记录审计
+      source.includes("from '~~/server/utils/storage/file-api'") ||
+      source.includes("from '~~/server/utils/broadcast-command'") && broadcastAudit.includes('recordAdminAudit')
+    return !audited
+  })
   assert.deepEqual(unaudited, Object.keys(AUDIT_EXEMPT_ROUTES).sort())
 })

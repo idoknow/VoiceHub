@@ -104,6 +104,15 @@
             {{ locale.actions.duplicate }}
             <span v-if="duplicateGroups.length" class="text-primary">({{ duplicateGroups.length }})</span>
           </button>
+          <button
+            :disabled="!can('songs:write')"
+            class="flex items-center gap-2 px-5 py-2.5 bg-bg-secondary border border-border-secondary hover:border-border-tertiary text-text-secondary text-xs font-bold rounded-lg transition-all active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed"
+            @click="showDurationBackfillModal = true"
+          >
+            <Timer :size="16" />
+            {{ locale.actions.backfillDuration }}
+            <span v-if="missingDurationCount" class="text-primary">({{ missingDurationCount }})</span>
+          </button>
           <button :disabled="!can('songs:write')"
             class="flex items-center gap-2 px-5 py-2.5 bg-bg-secondary border border-border-secondary hover:border-border-tertiary text-text-secondary text-xs font-bold rounded-lg transition-all active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed"
             @click="openAddSongModal"
@@ -712,6 +721,16 @@
       @delete-song="deleteSong"
     />
 
+    <!-- 补全音频时长弹窗 -->
+    <SongDurationBackfillModal
+      :show="showDurationBackfillModal"
+      :songs="songs"
+      :filtered-songs="filteredSongs"
+      :selected-songs="selectedSongObjects"
+      @close="showDurationBackfillModal = false"
+      @updated="handleDurationUpdated"
+    />
+
     <!-- 下载歌曲对话框 -->
     <SongDownloadDialog
       :show="showDownloadDialog"
@@ -1249,14 +1268,16 @@
                 v-model="editForm.playUrl"
                 type="text"
                 placeholder="http://..."
-                class="w-full bg-bg-primary border border-border-secondary rounded-lg px-4 py-3 text-sm text-text-primary focus:outline-none transition-all"
+                :disabled="Boolean(editForm.storageKey || editForm.storageFileId)"
+                class="w-full bg-bg-primary border border-border-secondary rounded-lg px-4 py-3 text-sm text-text-primary focus:outline-none transition-all disabled:opacity-50 disabled:cursor-not-allowed"
               />
               <input
                 v-else
                 v-model="addForm.playUrl"
                 type="text"
                 placeholder="http://..."
-                class="w-full bg-bg-primary border border-border-secondary rounded-lg px-4 py-3 text-sm text-text-primary focus:outline-none transition-all"
+                :disabled="Boolean(addForm.storageKey || addForm.storageFileId)"
+                class="w-full bg-bg-primary border border-border-secondary rounded-lg px-4 py-3 text-sm text-text-primary focus:outline-none transition-all disabled:opacity-50 disabled:cursor-not-allowed"
               />
               <p
                 v-if="
@@ -1277,7 +1298,30 @@
                 <X :size="10" />
                 {{ showEditModal ? editPlayUrlValidation.error : addPlayUrlValidation.error }}
               </p>
+              <p
+                v-if="activeForm.storageKey || activeForm.storageFileId"
+                class="text-[10px] text-text-tertiary font-bold px-1 flex items-center gap-1"
+              >
+                <Music :size="10" /> {{ uploadText('boundHint') }}
+              </p>
             </div>
+
+            <AdminSongAudioUpload
+              :storage-key="activeForm.storageKey || null"
+              :storage-file-id="activeForm.storageFileId || null"
+              :duration-seconds="activeAudioDurationSeconds"
+              :title="activeForm.title"
+              :artist="activeForm.artist"
+              :saved="savedUploads"
+              :disabled="showEditModal ? editLoading : addLoading"
+              @update:storage-key="setActiveStorageKey"
+              @update:storage-file-id="setActiveStorageFileId"
+              @update:cover="setActiveCover"
+              @metadata="applyAudioMetadata"
+              @apply-match="applyMatchedInfo"
+              @update:duration-seconds="setActiveAudioDuration"
+              @uploading-change="audioUploading = $event"
+            />
           </div>
 
           <div class="px-8 py-6 bg-bg-secondary-50 border-t border-border-secondary-50 flex gap-3 justify-end">
@@ -1288,7 +1332,11 @@
               {{ locale.dialog.cancel }}
             </button>
             <button
-              :disabled="(showEditModal ? editLoading : !canSubmitAddForm || addLoading) || !can('songs:write')"
+              :disabled="
+                (showEditModal ? editLoading : !canSubmitAddForm || addLoading) ||
+                audioUploading ||
+                !can('songs:write')
+              "
               class="px-8 py-2.5 bg-primary-hover hover:bg-primary text-text-primary text-xs font-black rounded-lg transition-all disabled:opacity-50"
               @click="showEditModal ? saveEditSong() : saveAddSong()"
             >
@@ -1323,8 +1371,10 @@ import { computed, onMounted, ref, watch, onUnmounted } from 'vue'
 import ConfirmDialog from '~/components/UI/ConfirmDialog.vue'
 import VotersModal from '~/components/Admin/VotersModal.vue'
 import DuplicateSongsModal from '~/components/Admin/DuplicateSongsModal.vue'
+import SongDurationBackfillModal from '~/components/Admin/SongDurationBackfillModal.vue'
 import SongDownloadDialog from '~/components/Admin/SongDownloadDialog.vue'
 import SongSourceReplaceModal from '~/components/Admin/SongSourceReplaceModal.vue'
+import AdminSongAudioUpload from '~/components/Admin/SongAudioUpload.vue'
 import SubmissionRemarkDialog from '~/components/Admin/SubmissionRemarkDialog.vue'
 import Pagination from '~/components/UI/Common/Pagination.vue'
 import CustomSelect from '~/components/UI/Common/CustomSelect.vue'
@@ -1334,6 +1384,7 @@ import {
   Search,
   Plus,
   Copy,
+  Timer,
   RotateCcw,
   ArrowLeftRight,
   Edit2,
@@ -1361,11 +1412,13 @@ import { useToast } from '~/composables/useToast'
 import { useSemesters } from '~/composables/useSemesters'
 import { useSongPlayer } from '~/composables/useSongPlayer'
 import { useLocale } from '~/utils/locale'
-import { useServerErrors } from '~/composables/useLocaleText'
+import { formatLocaleValue, useServerErrors } from '~/composables/useLocaleText'
 import { usePlatformConfig } from '~/composables/usePlatformConfig'
-import { BUILTIN_PLATFORMS, getPlatformDisplayName } from '~/utils/platforms'
+import { getPlatformLabel, getPlatformTagClass } from '~/utils/platforms'
 import { isBilibiliSong } from '~/utils/bilibiliSource'
 import { normalizeForMatch } from '~/utils/song-name-normalize'
+import { isMissingDuration } from '~/utils/duration-backfill'
+import { isStorageCoverUrl } from '~/utils/storage-cover'
 import { validateUrl, getCoverThumbUrl } from '~/utils/url'
 import { formatDuration, getBeijingDateString, getBeijingWeekday } from '~/utils/timeUtils'
 import dayjs from 'dayjs'
@@ -1379,6 +1432,9 @@ const { can } = usePermissions()
 const { showToast: showNotification } = useToast()
 const { localize: localizeServerError } = useServerErrors()
 const { admin, siteConfig, songs: songsLocale, currentLocale } = useLocale()
+// 歌曲音频上传文案复用存储配置分区的 upload 子分区
+const storageUploadLocale = computed(() => useSafeLocale(admin.value?.storageManager?.upload || {}))
+const uploadText = (key, ...args) => formatLocaleValue(storageUploadLocale.value?.[key], ...args)
 const locale = computed(() => {
   const base = admin.value?.songManagement || {}
   const emptyText = () => ''
@@ -1489,6 +1545,9 @@ const selectedSongId = ref(null)
 // 重复歌曲检测弹窗相关
 const showDuplicateModal = ref(false)
 
+// 补全音频时长弹窗相关
+const showDurationBackfillModal = ref(false)
+
 // 下载对话框相关
 const showDownloadDialog = ref(false)
 const selectedSongsForDownload = ref([])
@@ -1525,6 +1584,13 @@ const showEditModal = ref(false)
 // 期望播出日期可选下限：今天（北京时间），过往日期不可排期
 const playDateMin = computed(() => getBeijingDateString())
 const editLoading = ref(false)
+// 音频上传中禁止保存
+const audioUploading = ref(false)
+// 保存成功的上传文件，关闭弹窗时不删除
+const savedUploads = ref(null)
+const rememberSavedUploads = (form) => {
+  savedUploads.value = { storageFileId: form.storageFileId || null, cover: form.cover || '' }
+}
 const refreshDurationLoading = ref(false)
 const refreshCoverLoading = ref(false)
 const editForm = ref({
@@ -1542,6 +1608,8 @@ const editForm = ref({
   musicId: '',
   cover: '',
   playUrl: '',
+  storageKey: null,
+  storageFileId: null,
   durationSeconds: ''
 })
 const showSourceReplaceModal = ref(false)
@@ -1575,18 +1643,63 @@ const addForm = ref({
   musicId: '',
   cover: '',
   playUrl: '',
+  storageKey: null,
+  storageFileId: null,
   durationSeconds: ''
 })
 
+// 弹窗当前表单：新增与编辑共用同一套音频上传绑定
+const activeForm = computed(() => (showEditModal.value ? editForm.value : addForm.value))
+const activeAudioDurationSeconds = computed(() => {
+  const value = Number(activeForm.value.durationSeconds)
+  return Number.isFinite(value) && value > 0 ? value : null
+})
+const setActiveStorageKey = (value) => {
+  activeForm.value.storageKey = value
+}
+const setActiveStorageFileId = value => {
+  activeForm.value.storageFileId = value
+  if (value) activeForm.value.playUrl = ''
+}
+// 上传解析出的标签只填入空字段，不覆盖管理员已填内容。
+const applyAudioMetadata = ({ title, artist }) => {
+  const form = activeForm.value
+  let filled = false
+  if (title && !form.title.trim()) { form.title = title; filled = true }
+  if (artist && !form.artist.trim()) { form.artist = artist; filled = true }
+  if (filled) showNotification(uploadText('metadataFilled'), 'success')
+}
+const setActiveCover = value => {
+  if (!value) return
+  activeForm.value.cover = value
+  if (showEditModal.value) editCoverValidation.value = { valid: true, error: '', validating: false }
+  else addCoverValidation.value = { valid: true, error: '', validating: false }
+}
+const setActiveAudioDuration = (value) => {
+  activeForm.value.durationSeconds = value == null ? '' : value
+}
+// 匹配结果只写入管理员勾选的字段；存储歌曲的播放地址不受平台音源影响。
+const applyMatchedInfo = (payload) => {
+  const form = activeForm.value
+  if (payload.title) form.title = payload.title
+  if (payload.artist) form.artist = payload.artist
+  if (payload.musicPlatform) {
+    form.musicPlatform = payload.musicPlatform
+    form.musicId = payload.musicId || ''
+    if (!form.storageFileId) form.playUrl = ''
+  }
+}
+
 // 平台选项：内置平台按后台排序，插件音源使用插件显示名
 const { getAvailablePlatforms, loadPlatformConfig, pluginPlatforms } = usePlatformConfig()
-const platformLabel = (platform) => {
-  if (!platform) return ''
-  const plugin = pluginPlatforms.value.find((item) => item.platform === platform)
-  return plugin?.displayName || getPlatformDisplayName(platform, siteConfig.value, currentLocale.value)
-}
+const platformLabel = (platform) =>
+  getPlatformLabel(platform, {
+    siteConfig: siteConfig.value,
+    currentLocale: currentLocale.value,
+    pluginPlatforms: pluginPlatforms.value
+  })
 // 平台标签配色类名，插件音源统一走 plugin
-const platformTagClass = (platform) => (BUILTIN_PLATFORMS.includes(platform) ? platform : 'plugin')
+const platformTagClass = (platform) => getPlatformTagClass(platform)
 const musicPlatformOptions = computed(() => {
   const list = [...getAvailablePlatforms()]
   for (const value of [editForm.value.musicPlatform, addForm.value.musicPlatform]) {
@@ -1625,6 +1738,16 @@ let editCollaboratorSearchTimeout = null
 
 // 数据
 const songs = ref([])
+
+// 补全音频时长：缺少时长的歌曲计数与弹窗范围映射
+const missingDurationCount = computed(() => songs.value.filter(isMissingDuration).length)
+const selectedSongObjects = computed(() =>
+  songs.value.filter((song) => selectedSongs.value.includes(song.id))
+)
+const handleDurationUpdated = ({ songId, durationSeconds }) => {
+  const song = songs.value.find((item) => item.id === songId)
+  if (song) song.durationSeconds = durationSeconds
+}
 
 // 服务
 let songsService = null
@@ -1780,6 +1903,9 @@ const isAllSelected = computed(() => {
 
 // 计算属性：检查添加歌曲表单是否可以提交
 const canSubmitAddForm = computed(() => {
+  // 上传未完成时不可提交
+  if (audioUploading.value) return false
+
   // 必填字段检查
   if (
     !addForm.value.title.trim() ||
@@ -2238,7 +2364,8 @@ const openDownloadDialog = () => {
         musicPlatform: song.musicPlatform || 'unknown',
         requester: song.requester || getLocaleMessage('unknown'),
         musicId: song.musicId,
-        playUrl: song.playUrl
+        playUrl: song.playUrl,
+        durationSeconds: song.durationSeconds
       }
     }
   })
@@ -2395,7 +2522,10 @@ const editSong = (song) => {
     musicPlatform: song.musicPlatform || '',
     musicId: song.musicId || '',
     cover: song.cover || '',
-    playUrl: song.playUrl || '',
+    // 存储歌曲的 playUrl 是服务端按配置动态生成的，不回填到可编辑字段
+    playUrl: song.storageKey ? '' : song.playUrl || '',
+    storageKey: song.storageKey || null,
+    storageFileId: song.storageFileId || null,
     durationSeconds: song.durationSeconds || ''
   }
   editSourceSelection.value = null
@@ -2426,6 +2556,8 @@ const editSong = (song) => {
     selectedEditCollaborators.value = []
   }
 
+  audioUploading.value = false
+  savedUploads.value = null
   showEditModal.value = true
 }
 
@@ -2449,8 +2581,11 @@ const applySourceReplacement = (payload) => {
   // 勾选时同步采用新音源的歌名与歌手
   if (payload.title) editForm.value.title = payload.title
   if (payload.artist) editForm.value.artist = payload.artist
-  // 旧播放地址指向原音源，换源后必须清空避免继续使用旧链接
+  // 旧播放地址指向原音源，换源后必须清空避免继续使用旧链接；
+  // 绑定存储对象时同时解除绑定，保存后由服务端清理旧文件
   editForm.value.playUrl = ''
+  editForm.value.storageKey = null
+  editForm.value.storageFileId = null
   editSourceSelection.value = payload.selectionToken
     ? {
         musicPlatform: editForm.value.musicPlatform,
@@ -2464,6 +2599,10 @@ const applySourceReplacement = (payload) => {
 
 const saveEditSong = async () => {
   if (!can('songs:write')) return
+  if (audioUploading.value) {
+    showNotification(uploadText('uploadBeforeSave'), 'warning')
+    return
+  }
   if (!editForm.value.title || !editForm.value.artist) {
     showNotification(getNestedMessage('errors', 'songInfoRequired'), 'error')
     return
@@ -2530,12 +2669,15 @@ const saveEditSong = async () => {
       musicId: editForm.value.musicId || null,
       cover: editForm.value.cover || null,
       playUrl: editForm.value.playUrl || null,
+      storageKey: editForm.value.storageKey || null,
+      storageFileId: editForm.value.storageFileId || (editForm.value.storageKey ? undefined : null),
       durationSeconds:
         editForm.value.durationSeconds === '' || editForm.value.durationSeconds == null
           ? null
           : Number(editForm.value.durationSeconds),
       selectionToken
     })
+    rememberSavedUploads(editForm.value)
 
     await refreshSongs()
     showEditModal.value = false
@@ -2639,6 +2781,7 @@ const refreshCoverInModal = async () => {
 
 const cancelEditSong = () => {
   showEditModal.value = false
+  audioUploading.value = false
   showSourceReplaceModal.value = false
   editSourceSelection.value = null
   editForm.value = {
@@ -2655,6 +2798,8 @@ const cancelEditSong = () => {
     musicId: '',
     cover: '',
     playUrl: '',
+    storageKey: null,
+    storageFileId: null,
     durationSeconds: ''
   }
   originalEditSubmissionNote.value = ''
@@ -2686,6 +2831,8 @@ const cancelClearSubmissionNote = () => {
 
 const openAddSongModal = () => {
   if (!can('songs:write')) return
+  audioUploading.value = false
+  savedUploads.value = null
   addForm.value = {
     title: '',
     artist: '',
@@ -2696,6 +2843,8 @@ const openAddSongModal = () => {
     musicId: '',
     cover: '',
     playUrl: '',
+    storageKey: null,
+    storageFileId: null,
     durationSeconds: ''
   }
   showAddSongModal.value = true
@@ -2703,6 +2852,10 @@ const openAddSongModal = () => {
 
 const saveAddSong = async () => {
   if (!can('songs:write')) return
+  if (audioUploading.value) {
+    showNotification(uploadText('uploadBeforeSave'), 'warning')
+    return
+  }
   if (!addForm.value.title || !addForm.value.artist) {
     showNotification(getNestedMessage('errors', 'songInfoRequired'), 'error')
     return
@@ -2766,11 +2919,13 @@ const saveAddSong = async () => {
       musicId: addForm.value.musicId || null,
       cover: addForm.value.cover || null,
       playUrl: addForm.value.playUrl || null,
+      storageFileId: addForm.value.storageFileId || null,
       durationSeconds:
         addForm.value.durationSeconds === '' || addForm.value.durationSeconds == null
           ? null
           : Number(addForm.value.durationSeconds)
     })
+    rememberSavedUploads(addForm.value)
 
     await refreshSongs()
     showAddSongModal.value = false
@@ -2785,6 +2940,8 @@ const saveAddSong = async () => {
       musicId: '',
       cover: '',
       playUrl: '',
+      storageKey: null,
+      storageFileId: null,
       durationSeconds: ''
     }
     clearSelectedUser()
@@ -2802,6 +2959,7 @@ const saveAddSong = async () => {
 
 const cancelAddSong = () => {
   showAddSongModal.value = false
+  audioUploading.value = false
   addForm.value = {
     title: '',
     artist: '',
@@ -2812,6 +2970,8 @@ const cancelAddSong = () => {
     musicId: '',
     cover: '',
     playUrl: '',
+    storageKey: null,
+    storageFileId: null,
     durationSeconds: ''
   }
   addCoverValidation.value = { valid: true, error: '', validating: false }
@@ -3025,7 +3185,7 @@ onMounted(async () => {
 
 // URL验证函数
 const validateAddCoverUrl = async (url) => {
-  if (!url) {
+  if (!url || isStorageCoverUrl(url)) {
     addCoverValidation.value = { valid: true, error: '', validating: false }
     return
   }
@@ -3055,7 +3215,7 @@ const validateAddPlayUrl = async (url) => {
 }
 
 const validateEditCoverUrl = async (url) => {
-  if (!url) {
+  if (!url || isStorageCoverUrl(url)) {
     editCoverValidation.value = { valid: true, error: '', validating: false }
     return
   }

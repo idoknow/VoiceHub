@@ -3,6 +3,7 @@ import { db } from '~/drizzle/db'
 import { schedules, songs, votes, requestTimes } from '~/drizzle/schema'
 import { eq, sql } from 'drizzle-orm'
 import { recordAdminAudit } from '~~/server/utils/admin-audit'
+import { lockStorage, releaseDeletedSongStorage } from '~~/server/utils/storage/file-store'
 
 export default defineEventHandler(async (event) => {
   const user = event.context.user
@@ -21,6 +22,7 @@ export default defineEventHandler(async (event) => {
 
     // 使用事务确保删除操作的原子性
     const result = await db.transaction(async (tx) => {
+      await lockStorage(tx)
       // 在事务中重新检查歌曲是否存在
       const songResult = await tx.select().from(songs).where(eq(songs.id, body.songId)).limit(1).for('update')
       const song = songResult[0]
@@ -54,13 +56,14 @@ export default defineEventHandler(async (event) => {
               accepted: sql`GREATEST(0, accepted - 1)`
             })
             .where(eq(requestTimes.id, song.hitRequestId))
-          console.log(`已减少投稿时段 ${song.hitRequestId} 的接纳数量`)
+          console.log(`已减少投稿计划 ${song.hitRequestId} 的接纳数量`)
         } catch (error) {
-          console.error(`减少投稿时段接纳数量失败: ${error.message}`)
+          console.error(`减少投稿计划接纳数量失败: ${error.message}`)
         }
       }
 
       // 删除歌曲
+      await releaseDeletedSongStorage(tx, [song.id])
       const deletedSong = await tx.delete(songs).where(eq(songs.id, body.songId)).returning()
       const deletedSongData = deletedSong[0]
 

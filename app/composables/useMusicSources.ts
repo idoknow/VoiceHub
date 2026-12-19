@@ -19,7 +19,9 @@ import {
 import { getBilibiliTrackUrl, searchBilibili, parseBilibiliId } from '~/utils/bilibiliSource'
 import { evaluateLyricDataMatch, hasWordTiming } from '~/utils/lyric/lyricMatchQuality'
 import { isPlaybackUrlInvalid } from '~/utils/invalidPlaybackUrls'
+import { normalizeDurationSeconds } from '~/utils/preview-duration'
 import { getNeteaseCatalogResult } from '~/utils/neteaseCatalog'
+import { getSyncedTimestamp } from './useSyncedTime'
 import { getNeteaseQualityLevel } from './useAudioQuality'
 import { useLyricSettings } from './useLyricSettings'
 import { usePlatformConfig } from './usePlatformConfig'
@@ -95,6 +97,7 @@ type LyricProgressPayload = {
 type LyricProgressCallback = (payload: LyricProgressPayload) => void
 
 type LyricUpgradeMeta = {
+  audioVersion?: string
   selectionToken?: string
   songId?: number
   title?: string
@@ -349,7 +352,7 @@ const getLyricCacheKey = (
   // 优先级不同时抓取路径不同，结果可能不同；无显式 priority 的调用不区分
   const priority = meta?.priority || ''
   const durationBucket = meta?.duration ? Math.round(meta.duration / 5000) : 0
-  return `lyric-v2:${platform}:${id}:${title}:${artist}:${album}:${durationBucket}:${upgradeFlag}:${priority}:${settingsFlag}`
+  return `lyric-v3:${platform}:${id}:${title}:${artist}:${album}:${durationBucket}:${upgradeFlag}:${priority}:${settingsFlag}:${meta?.audioVersion || ''}`
 }
 
 const cloneLyricData = (data: LyricResultData): LyricResultData => ({
@@ -1877,6 +1880,7 @@ export const useMusicSources = () => {
     options?: {
       unblock?: boolean
       bilibiliCid?: string
+      onlySource?: string
       excludeSources?: string[]
       musicInfo?: { title?: string; artist?: string; album?: string; rawItem?: any }
     }
@@ -1885,6 +1889,7 @@ export const useMusicSources = () => {
     url?: string
     source?: string
     actualQuality?: string | null
+    expiresAt?: number
     error?: string
   }> => {
     // 特殊处理 netease-podcast 平台：使用网易云逻辑但禁用 unblock
@@ -2015,15 +2020,22 @@ export const useMusicSources = () => {
         }
       }
 
+      if (platform === 'netease' && options?.onlySource === 'vkeys') {
+        const source = enabledSources.find((item) => item.id === 'vkeys')
+        if (source) sourcesToTry.push({ source, type: 'netease' })
+      }
+
       // 逐个尝试音源
       for (const { source, type } of sourcesToTry) {
-        if (options?.excludeSources?.includes(source.id)) {
+        if (options?.excludeSources?.includes(source.id) ||
+          (options?.onlySource && options.onlySource !== source.id)) {
           continue
         }
 
         try {
           let url: string | null = null
           let actualQuality: string | null | undefined
+          let expiresAt: number | undefined
 
           if (source.id === 'bilibili') {
             const result = await getBilibiliTrackUrl(idParam, options?.bilibiliCid)
@@ -2178,14 +2190,21 @@ export const useMusicSources = () => {
               params.cookie = cookie
             }
 
+            const requestedAt = getSyncedTimestamp()
             const response = await $fetch(`${source.baseUrl}/song/url/v1`, {
               params,
+              cache: 'no-store',
+              retry: 0,
               timeout: source.timeout || 8000
             })
 
             const result = getNeteaseCatalogResult(response, idParam)
             url = result?.url || null
             actualQuality = result?.actualQuality
+            if (result?.expiresIn !== undefined) {
+              const deadline = Math.floor(requestedAt + result.expiresIn * 1000)
+              if (Number.isSafeInteger(deadline)) expiresAt = deadline
+            }
           }
 
           if (url) {
@@ -2202,7 +2221,8 @@ export const useMusicSources = () => {
               const validation = await validatePlayUrl(url)
 
               if (validation.valid) {
-                return { success: true, url, source: source.id, actualQuality }
+                if (expiresAt !== undefined && expiresAt <= getSyncedTimestamp()) continue
+                return { success: true, url, source: source.id, actualQuality, expiresAt }
               } else {
                 // 继续尝试下一个音源
               }
@@ -2227,15 +2247,37 @@ export const useMusicSources = () => {
    * NeteaseCloudMusicApi 优先，其次 vkeys；腾讯仅 vkeys
    */
   const getLyrics = async (
-    platform: 'netease' | 'tencent' | 'migu',
-    id: number | string,
+    platform: string | null | undefined,
+    id: number | string | null | undefined,
     meta?: LyricUpgradeMeta
   ): Promise<{
     success: boolean
     data?: { lrc: string; trans?: string; yrc?: string; ttml?: string }
     error?: string
   }> => {
-    return fetchLyricsWithoutUpgrade(platform, id, meta)
+    if (platform && id) return fetchLyricsWithoutUpgrade(platform as 'netease' | 'tencent' | 'migu', id, meta)
+    if (!meta?.title?.trim() || !meta?.artist?.trim()) return { success: false }
+    const priority = meta.priority || useLyricSettings().lyricPriority.value
+    const targets = (priority === 'official' ? ['netease'] : priority === 'qm' ? ['tencent'] : ['netease', 'tencent']) as Array<'netease' | 'tencent'>
+    for (const target of targets) {
+      if (!globalEnabledPlatforms.value.includes(target)) {
+        console.info(`[getLyrics] 元数据匹配跳过已停用平台: ${target}`)
+        continue
+      }
+      for (const keywords of buildLyricUpgradeQueries(meta).slice(0, 2)) {
+        try {
+          const searched = await searchSongs({ keywords, platform: target, type: 1, limit: 10 })
+          if (!searched.success || !Array.isArray(searched.data)) continue
+          const candidates = searched.data.filter((song: any) => song.musicId && (!song.musicPlatform || song.musicPlatform === target))
+            .map((song: any) => ({ ...song, duration: normalizeDurationSeconds(song.durationSeconds ?? song.duration) * 1000 || undefined }))
+          const matched = pickBestLyricCandidate(candidates, meta)
+          if (!matched?.musicId) continue
+          const result = await fetchLyricsWithoutUpgrade(target, matched.musicId, { ...meta, allowCrossPlatformUpgrade: false })
+          if (result.success) return result
+        } catch (error) { console.warn('[getLyrics] 元数据歌词匹配失败:', error) }
+      }
+    }
+    return { success: false }
   }
 
   /**
