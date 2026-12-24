@@ -145,6 +145,9 @@ function settingsRuntime() {
     stripSuperAdminOnlySettingFields, findSuperAdminOnlySettingFields, MUSIC_SOURCE_PLATFORMS,
     API_LOG_LEVELS, LOG_RETENTION_MAX_DAYS, MIN_API_LOG_RETENTION_DAYS, MIN_AUDIT_LOG_RETENTION_DAYS,
     getAggregateOAuthLoginTypesOrDefault: () => [],
+    SITE_IMAGE_SETTING_FIELDS: ['siteLogoUrl', 'schoolLogoHomeUrl', 'schoolLogoPrintUrl'],
+    assertSiteImageFiles: async () => {},
+    releaseSiteImageFiles: async () => {},
     smtpStub: { getInstance: () => ({ initializeSmtpConfig: async () => true }) },
     recordAdminAudit: async (_event: any, action: string, options: any) => { audits.push({ action, options }) }
   }
