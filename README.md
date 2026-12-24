@@ -883,6 +883,7 @@ VoiceHub/
 │   │   │   │   ├── CustomSelect.vue   # 自定义选择器
 │   │   │   │   ├── DataTable.vue      # 通用数据表格组件
 │   │   │   │   ├── ErrorBoundary.vue  # 错误边界组件
+│   │   │   │   ├── ImageUploadInput.vue # 站点图片上传输入框
 │   │   │   │   ├── InputField.vue     # 通用输入框组件
 │   │   │   │   ├── LoadingState.vue   # 加载状态组件
 │   │   │   │   ├── MethodCard.vue     # 可展开卡片组件
@@ -1259,7 +1260,8 @@ VoiceHub/
 │   │   │   │   ├── cleanup/drain.post.ts # 执行一批持久化清理
 │   │   │   │   ├── cleanup/requeue.post.ts # 把保留的清理任务重新排队
 │   │   │   │   ├── song-audio/uploads/ # 歌曲音频上传会话（签发、查询、完成、取消）
-│   │   │   │   └── song-cover/uploads/ # 歌曲内嵌封面上传会话
+│   │   │   │   ├── song-cover/uploads/ # 歌曲内嵌封面上传会话
+│   │   │   │   └── site-image/uploads/ # 站点图片上传会话
 │   │   │   ├── system-settings/     # 系统设置API
 │   │   │   │   ├── [scope].ts       # 按模块隔离的配置读取与更新
 │   │   │   │   ├── env-oauth-import.post.ts # 导入环境变量OAuth配置
@@ -1539,6 +1541,7 @@ VoiceHub/
 │   │   ├── admin-audit.ts # 管理员操作审计记录（脱敏摘要、静默失败）
 │   │   ├── admin-password-policy.ts # 管理员重置密码基础校验策略
 │   │   ├── admin-permission-routes.ts # 后台接口权限守卫表
+│   │   ├── admin-route-access.ts # 高危接口权限复核
 │   │   ├── admin-settings-scope.ts # 模块配置权限与字段白名单
 │   │   ├── apiError.ts     # 统一错误码抛出助手 createApiError
 │   │   ├── apiKeyUtils.ts  # API Key生成、哈希与校验
@@ -1579,6 +1582,7 @@ VoiceHub/
 │   │   ├── ip-utils.ts     # IP地址工具
 │   │   ├── permission-admin.ts # 权限矩阵数据层
 │   │   ├── permission-policy.ts # 权限模板/显式授权校验与安全阀纯策略
+│   │   ├── request-path.ts # 与路由器同源的请求路径读取
 │   │   ├── requestTimeAssignment.ts # 事务内投稿计划分配：优先级、同层随机、满额降级与名额扣减
 │   │   ├── requestTimeValidation.ts # 投稿计划优先级/投稿属性/时间范围字段格式校验
 │   │   ├── jwt-enhanced.ts # JWT工具
