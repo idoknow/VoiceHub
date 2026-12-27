@@ -1042,6 +1042,7 @@ VoiceHub/
 │       ├── audio-upload.ts     # 音频上传扩展名/大小校验
 │       ├── bilibiliSource.ts  # 哔哩哔哩音源
 │       ├── broadcast-session.ts # 播出租约期限与连接监测
+│       ├── commentVoicePlayer.ts # 评论语音播放器
 │       ├── cover-theme.ts    # 封面取色与歌词主题色（AMLL 调色板）
 │       ├── debounce.ts       # 防抖工具
 │       ├── duration-backfill.ts # 补全歌曲时长范围筛选与失败重试口径
@@ -1072,6 +1073,7 @@ VoiceHub/
 │       ├── storageProviders.ts # 存储厂商展示副本
 │       ├── neteaseApi.ts      # 网易云音乐API
 │       ├── neteaseCatalog.ts  # 网易云曲库播放响应的歌曲、音质与试听标记核验
+│       ├── neteaseComments.ts # 网易云评论归一化（语音、主创说标签与楼中楼）
 │       ├── qqCookie.ts        # QQ音乐登录Cookie存取与续期广播
 │       ├── qqUserLibrary.ts   # QQ音乐用户资料库
 │       ├── oauth-register.ts  # OAuth注册工具
@@ -1559,9 +1561,9 @@ VoiceHub/
 │   │   ├── astrbot-weekly-config.ts # 本周歌单显示配置与排版归一化
 │   │   ├── astrbot-error-telemetry.ts # 群聊异常通知的脱敏与限长
 │   │   ├── astrbot-backup.ts # 四平台绑定备份恢复
-│   │   ├── auth.ts         # 认证工具函数
 │   │   ├── auth-route-policy.ts # 强制改密期间的接口访问策略
 │   │   ├── backup-filename.ts # 备份文件名白名单与路径遍历校验
+│   │   ├── backup-restore-policy.ts # 备份恢复提权防护与上传文件名规范化
 │   │   ├── backup-test-credentials.ts # 备份测试凭证生成与校验
 │   │   ├── bilibiliWbi.ts  # Bilibili WBI签名工具
 │   │   ├── broadcast-command.ts # 播出命令鉴权与审计封装
@@ -1605,6 +1607,7 @@ VoiceHub/
 │   │   │   ├── store.ts     # 配置读写、名称解析、产物落盘与刷新
 │   │   │   ├── tickets.ts   # 加密凭证签发与校验
 │   │   │   └── types.ts     # 插件类型定义
+│   │   ├── migu-song-meta.ts # 咪咕歌曲 VIP 元数据查询、缓存与播放链接路径转换
 │   │   ├── native_common.ts # 原生API通用工具
 │   │   ├── music-resolve-rate-limit.ts # 匿名播放取链共享限流
 │   │   ├── native_tx.ts    # 腾讯音乐原生API
@@ -1636,6 +1639,7 @@ VoiceHub/
 │   │   ├── songDurationFetcher.ts # 外部平台歌曲时长获取工具
 │   │   ├── restoreScheduleSongPool.ts # 排期备选池恢复工具
 │   │   ├── s3Client.ts     # S3 兼容存储客户端（AWS Signature V4）
+│   │   ├── safe-media-response.ts # 代理图片/媒体安全 MIME 白名单、魔数校验与 CSP 常量
 │   │   ├── schedule-date-query.ts # 排期日期查询校验与 UTC 边界
 │   │   ├── schedulePlacementConstraint.ts # 排期落位硬约束（期望时段）
 │   │   ├── scheduleReplayBinding.ts # 排期重播绑定工具

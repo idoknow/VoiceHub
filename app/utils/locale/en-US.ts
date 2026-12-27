@@ -1145,6 +1145,14 @@ export const pages = {
         `Binding ${providerName} account: ${providerUsername}`,
       createWithProvider: (providerName: string) => `Create a new account with ${providerName}`,
       loginSubtitle: 'Sign in to your VoiceHub account',
+      alreadyLoggedIn: (name: string, username: string) => {
+        const label = name && username && name !== username ? `${name} (${username})` : name || username
+        return `Signed in as ${label}`
+      },
+      alreadyLoggedInHint:
+        'Signing in with another account switches this browser to that account and signs the current one out here.',
+      backToHome: 'Back to Home',
+      sessionExpired: 'Your session has expired. Please sign in again.',
       setUsername: 'Set Username',
       accountName: 'Username',
       usernamePlaceholder: 'Enter username',
@@ -1574,7 +1582,18 @@ export const pages = {
       openImagePreview: 'View full image',
       closeImagePreview: 'Close image',
       originalComment: 'Original comment',
+      creatorBadge: 'Creator',
+      voiceComment: 'Voice comment',
+      playVoice: 'Play voice',
+      pauseVoice: 'Pause voice',
+      voicePlayFailed: 'Failed to play voice comment',
+      voiceTranscript: 'Transcript',
+      showTranscript: 'Show text',
+      hideTranscript: 'Hide text',
       showMoreReplies: 'Show more replies',
+      loadMoreReplies: 'More replies',
+      loadingReplies: 'Loading replies...',
+      repliesLoadFailed: 'Failed to load replies',
       hideReplies: 'Collapse replies',
       unlike: 'Unlike',
       like: 'Like comment',
